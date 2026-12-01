@@ -5,7 +5,7 @@ import { GAME } from './config.js';
 import { World } from './world.js';
 import { Player, Wolf, FX } from './entities.js';
 import { Input } from './input.js';
-import { Renderer, timeOfDay } from './render.js';
+import { Renderer, timeOfDay, dayLengthFor } from './render.js';
 import { craftableList, applyCraft } from './crafting.js';
 import { applyShot } from './shots.js';
 import { sfx, unlockAudio, toggleMute } from './audio.js';
@@ -35,6 +35,10 @@ const state = {
   spawnTimer: 0,
   time: 0,
   paused: false,
+  quest: { stage: 0, wood: 0, done: false },
+  freeze: 0,
+  siegeTimer: 0,
+  nightSpawned: 0,
 };
 
 function setFlash(text) {
@@ -43,6 +47,29 @@ function setFlash(text) {
 
 function refreshCraft() {
   state.craftList = craftableList(state.player, state.world);
+}
+
+// The day-one quest chain: gather wood, raise a campfire, be beside it at
+// nightfall. Each finished step rings the little ding and moves on.
+function updateQuest() {
+  const q = state.quest;
+  if (!q || q.done) return;
+  if (q.stage === 0 && q.wood >= 3) {
+    q.stage = 1;
+    sfx.ding();
+    setFlash('Wood gathered! Now build a campfire.');
+  } else if (q.stage === 1 && state.world.structures.some((s) => s.kind === 'campfire')) {
+    q.stage = 2;
+    sfx.ding();
+    setFlash('Campfire built! Be beside it when night falls.');
+  } else if (q.stage === 2) {
+    const nearFire = state.world.structuresNear(state.player.x, state.player.y, 200, 'campfire').length > 0;
+    if (timeOfDay(state).phase === 3 && nearFire) {
+      q.done = true;
+      sfx.ding();
+      setFlash('Day 1 goals complete — you are ready for the hollow.');
+    }
+  }
 }
 
 function tryGatherAt(wx, wy) {
@@ -62,6 +89,7 @@ function tryGatherAt(wx, wy) {
     player.facing = angleTo(player.x, player.y, wolf.x, wolf.y);
     player.swing = 1;
     sfx.hit();
+    state.freeze = 0.05; // hit-stop: the blow lands with weight
     const died = wolf.hurt(player.damage, fx);
     fx.floatText(wolf.x, wolf.y - 30, `-${player.damage}`, '#ff9d8a');
     if (died) {
@@ -87,11 +115,13 @@ function tryGatherAt(wx, wy) {
   if (node.kind === 'rock') sfx.mine();
   else sfx.chop();
   const yield_ = world.hitNode(node, player.gatherPower);
+  state.freeze = 0.05; // hit-stop on every landed chop and strike
   fx.burst(node.x, node.y - 10, 6, node.kind === 'tree' ? '#7a9a4d' : '#b9c4cc');
   if (yield_) {
     for (const [k, v] of Object.entries(yield_)) {
       player.inv[k] = (player.inv[k] || 0) + v;
       player.gathered += v;
+      if (k === 'wood') state.quest.wood += v;
       const label = { wood: 'Wood', stone: 'Stone', food: 'Food', fiber: 'Fiber' }[k];
       fx.floatText(node.x, node.y - 34, `+${v} ${label}`, '#ffe9a8');
     }
@@ -112,16 +142,19 @@ function tryCraft(recipeId) {
   }
 }
 
-function spawnWolves(count) {
+function spawnWolves(count, quiet = false) {
   const { player } = state;
   for (let i = 0; i < count; i++) {
     const a = range(Math.random, 0, Math.PI * 2);
     const r = range(Math.random, 520, 720);
     const x = clamp(player.x + Math.cos(a) * r, 60, GAME.worldWidth - 60);
     const y = clamp(player.y + Math.sin(a) * r, 60, GAME.worldHeight - 60);
-    state.wolves.push(new Wolf(x, y, state.day));
+    // From the third night the pack runs swift wolves: faster, frailer.
+    const swift = state.day >= GAME.swiftWolfFromDay && Math.random() < GAME.swiftWolfChance;
+    state.wolves.push(new Wolf(x, y, state.day, swift));
   }
-  if (count > 0) {
+  state.nightSpawned += count;
+  if (count > 0 && !quiet) {
     setFlash(`Night ${state.day}: ${count} shadewolves are hunting you!`);
     sfx.wolfHowl();
   }
@@ -130,7 +163,7 @@ function spawnWolves(count) {
 function advanceClock(dt) {
   const prev = timeOfDay(state);
   state.timeInDay += dt;
-  const cycle = GAME.dayLengthSec + GAME.nightLengthSec;
+  const cycle = dayLengthFor(state.day) + GAME.nightLengthSec;
   if (state.timeInDay >= cycle) {
     state.timeInDay -= cycle;
     state.day += 1;
@@ -148,7 +181,15 @@ function advanceClock(dt) {
   const now = timeOfDay(state);
   if (prev.phase !== 3 && now.phase === 3) {
     // Nightfall: the wolves arrive.
-    spawnWolves(2 + state.day);
+    state.nightSpawned = 0;
+    state.siegeTimer = GAME.finalNightTrickleSec;
+    if (state.day >= GAME.daysToWin) {
+      // The fifth night is the siege: a heavy first wave, then a trickle.
+      spawnWolves(GAME.finalNightBaseWolves);
+      setFlash('The final night: the whole pack descends on the hollow!');
+    } else {
+      spawnWolves(2 + state.day);
+    }
     sfx.night();
     state.objective = 'Night: stay near the fire. Wolves hunt in the dark.';
   }
@@ -228,6 +269,22 @@ function updatePlaying(dt) {
     }
   }
 
+  // Hit-flash timers on resource nodes run down.
+  for (const n of world.nodes) {
+    if (n.flashT > 0) n.flashT = Math.max(0, n.flashT - dt);
+  }
+
+  // Final-night siege: more wolves seep in until the pack is spent.
+  if (timeOfDay(state).phase === 3 && state.day >= GAME.daysToWin
+    && state.nightSpawned < GAME.finalNightMaxWolves) {
+    state.siegeTimer -= dt;
+    if (state.siegeTimer <= 0) {
+      state.siegeTimer = GAME.finalNightTrickleSec;
+      spawnWolves(Math.min(2, GAME.finalNightMaxWolves - state.nightSpawned), true);
+    }
+  }
+
+  updateQuest();
   fx.update(dt);
   if (state.flashMessage) {
     state.flashMessage.life -= dt;
@@ -252,6 +309,10 @@ function resetGame() {
   state.objective = 'Gather wood and stone — build a campfire before nightfall.';
   state.flashMessage = null;
   state.raining = false;
+  state.quest = { stage: 0, wood: 0, done: false };
+  state.freeze = 0;
+  state.siegeTimer = 0;
+  state.nightSpawned = 0;
   refreshCraft();
   renderer.snapCamera(state.player);
 }
@@ -270,7 +331,13 @@ function frame(now) {
       renderer.snapCamera(state.player);
     }
   } else if (state.screen === 'playing') {
-    updatePlaying(dt);
+    if (state.freeze > 0) {
+      // Hit-stop: a landed blow freezes the world's logic for a beat
+      // while the renderer keeps drawing the frame.
+      state.freeze -= dt;
+    } else {
+      updatePlaying(dt);
+    }
   } else if (state.screen === 'paused') {
     if (input.wasPressed('KeyP') || input.wasPressed('Escape') || input.clicked) {
       state.screen = 'playing';

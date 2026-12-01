@@ -51,6 +51,8 @@ export class World {
           radius: kind === 'tree' ? 26 : kind === 'rock' ? 30 : 20,
           sway: rng() * Math.PI * 2,
           variant: intRange(rng, 0, 2),
+          scale: range(rng, 0.82, 1.22),
+          flashT: 0,
         });
       }
     }
@@ -99,6 +101,7 @@ export class World {
 
   hitNode(node, damage) {
     node.hp -= damage;
+    node.flashT = 0.07; // two frames of white flash on a landed hit
     if (node.hp <= 0) {
       const def = NODE_KINDS[node.kind];
       return { ...def.yield };

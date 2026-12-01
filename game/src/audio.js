@@ -75,6 +75,7 @@ export const sfx = {
   wolfHowl() { blip(380, 620, 0.7, 'sine', 0.1); blip(620, 420, 0.6, 'sine', 0.08, 0.5); },
   hit() { noiseBurst(0.08, 0.4, 1600); blip(200, 120, 0.07, 'square', 0.15); },
   dawn() { blip(392, 392, 0.15, 'sine', 0.15); blip(523, 523, 0.2, 'sine', 0.15, 0.14); blip(659, 659, 0.3, 'sine', 0.15, 0.28); },
+  ding() { blip(1047, 1047, 0.16, 'sine', 0.22); blip(1568, 1568, 0.3, 'sine', 0.18, 0.09); },
   night() { blip(196, 147, 0.5, 'sine', 0.14); blip(147, 110, 0.7, 'sine', 0.12, 0.4); },
   win() { [523, 659, 784, 1047].forEach((f, i) => blip(f, f, 0.25, 'triangle', 0.2, i * 0.16)); },
   lose() { [330, 262, 196, 131].forEach((f, i) => blip(f, f * 0.9, 0.35, 'sawtooth', 0.14, i * 0.22)); },

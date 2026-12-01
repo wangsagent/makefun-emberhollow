@@ -92,6 +92,7 @@ export class Player {
     this.health = clamp(this.health - amount, 0, this.maxHealth);
     this.hurtFlash = 1;
     fx.burst(this.x, this.y, 10, '#e04848');
+    fx.addShake(3, 0.1); // a bite lands: the screen kicks for 100ms
     return this.health <= 0;
   }
 
@@ -110,13 +111,16 @@ export class Player {
 }
 
 export class Wolf {
-  constructor(x, y, day) {
+  constructor(x, y, day, swift = false) {
     this.x = x;
     this.y = y;
-    this.radius = 20;
-    this.hp = GAME.wolfHealth + (day - 1) * 12;
+    this.swift = swift;
+    this.radius = swift ? 18 : 20;
+    const baseHp = GAME.wolfHealth + (day - 1) * 12;
+    this.hp = swift ? Math.round(baseHp * GAME.swiftWolfHpMul) : baseHp;
     this.maxHp = this.hp;
-    this.speed = GAME.wolfSpeed + (day - 1) * 8 + range(Math.random, -8, 8);
+    const baseSpeed = GAME.wolfSpeed + (day - 1) * 8 + range(Math.random, -8, 8);
+    this.speed = swift ? baseSpeed * GAME.swiftWolfSpeedMul : baseSpeed;
     this.attackCooldown = 0;
     this.hurtFlash = 0;
     this.walkPhase = Math.random() * 6;
@@ -186,6 +190,13 @@ export class FX {
   constructor() {
     this.particles = [];
     this.texts = [];
+    this.shakeMag = 0;
+    this.shakeTime = 0;
+  }
+
+  addShake(mag, dur) {
+    this.shakeMag = Math.max(this.shakeMag, mag);
+    this.shakeTime = Math.max(this.shakeTime, dur);
   }
 
   burst(x, y, n, color) {
@@ -224,6 +235,10 @@ export class FX {
   }
 
   update(dt) {
+    if (this.shakeTime > 0) {
+      this.shakeTime -= dt;
+      if (this.shakeTime <= 0) this.shakeMag = 0;
+    }
     for (const p of this.particles) {
       p.x += p.vx * dt;
       p.y += p.vy * dt;

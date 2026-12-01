@@ -13,16 +13,23 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
+export function dayLengthFor(day) {
+  // Day 1 is compressed so the first wolf wave lands inside the first minute.
+  return day === 1 ? GAME.firstDayLengthSec : GAME.dayLengthSec;
+}
+
 export function timeOfDay(state) {
   // t: 0..1 across the full day (day then night). Returns phase + darkness 0..1.
-  const dayFrac = GAME.dayLengthSec / (GAME.dayLengthSec + GAME.nightLengthSec);
-  const t = state.timeInDay / (GAME.dayLengthSec + GAME.nightLengthSec);
+  const dayLen = dayLengthFor(state.day);
+  const cycle = dayLen + GAME.nightLengthSec;
+  const dayFrac = dayLen / cycle;
+  const t = state.timeInDay / cycle;
   let phase = 1;
   let darkness = 0;
-  if (t < 0.08) { phase = 0; darkness = lerp(0.55, 0.05, t / 0.08); }
+  if (t < 0.08) { phase = 0; darkness = lerp(0.7, 0.05, t / 0.08); }
   else if (t < dayFrac - 0.1) { phase = 1; darkness = 0.02; }
-  else if (t < dayFrac) { phase = 2; darkness = lerp(0.05, 0.6, (t - (dayFrac - 0.1)) / 0.1); }
-  else { phase = 3; darkness = 0.78; }
+  else if (t < dayFrac) { phase = 2; darkness = lerp(0.05, 0.8, (t - (dayFrac - 0.1)) / 0.1); }
+  else { phase = 3; darkness = 0.86; }
   return { phase, darkness, dayFrac, t };
 }
 
@@ -31,6 +38,11 @@ export class Renderer {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.camera = { x: 0, y: 0 };
+    this.effX = 0; // camera + screen-shake offset, recomputed every frame
+    this.effY = 0;
+    this.leaves = [];
+    this.leafAcc = 0;
+    this.lastTime = 0;
     this.rainDrops = [];
     for (let i = 0; i < 130; i++) {
       this.rainDrops.push({ x: Math.random() * GAME.canvasWidth, y: Math.random() * GAME.canvasHeight, s: 500 + Math.random() * 300 });
@@ -54,9 +66,13 @@ export class Renderer {
     const { world, player, wolves, fx, time } = state;
     ctx.clearRect(0, 0, GAME.canvasWidth, GAME.canvasHeight);
     const tod = timeOfDay(state);
+    // Screen shake: while fx.shakeTime runs, the whole view kicks a few px.
+    const shaking = fx.shakeTime > 0 && fx.shakeMag > 0;
+    this.effX = this.camera.x + (shaking ? (Math.random() * 2 - 1) * fx.shakeMag : 0);
+    this.effY = this.camera.y + (shaking ? (Math.random() * 2 - 1) * fx.shakeMag : 0);
     this.drawGround(state, tod);
     ctx.save();
-    ctx.translate(-Math.round(this.camera.x), -Math.round(this.camera.y));
+    ctx.translate(-Math.round(this.effX), -Math.round(this.effY));
     this.drawPonds(world);
     this.drawDecor(world);
     this.drawNodes(world, time);
@@ -65,6 +81,8 @@ export class Renderer {
     this.drawPlayer(player, time);
     this.drawFx(fx);
     ctx.restore();
+    this.updateLeaves(state);
+    this.drawLeaves();
     this.drawLighting(state, tod);
     if (state.raining) this.drawRain(time);
     this.drawHud(state, tod);
@@ -77,8 +95,8 @@ export class Renderer {
     const { ctx } = this;
     const g = ctx.createLinearGradient(0, 0, 0, GAME.canvasHeight);
     if (tod.phase === 3) {
-      g.addColorStop(0, '#1d2b1f');
-      g.addColorStop(1, '#16211a');
+      g.addColorStop(0, '#131e15');
+      g.addColorStop(1, '#0c140e');
     } else if (tod.phase === 0) {
       g.addColorStop(0, '#7fae62');
       g.addColorStop(1, '#5d8f4a');
@@ -94,7 +112,7 @@ export class Renderer {
     // Subtle ground texture: darker patches in world space.
     const { world } = state;
     ctx.save();
-    ctx.translate(-Math.round(this.camera.x), -Math.round(this.camera.y));
+    ctx.translate(-Math.round(this.effX), -Math.round(this.effY));
     ctx.fillStyle = 'rgba(0,0,0,0.05)';
     for (let i = 0; i < 90; i++) {
       const gx = ((i * 379) % GAME.worldWidth) + 40;
@@ -171,6 +189,14 @@ export class Renderer {
     for (const n of visible) {
       const sway = Math.sin(time * 1.4 + n.sway) * 2;
       if (n.kind === 'tree') {
+        // The pine leans a degree or two in the wind, pivoting at its roots,
+        // and no two pines stand at quite the same size.
+        const lean = Math.sin(time * 0.9 + n.sway) * 0.03;
+        ctx.save();
+        ctx.translate(n.x, n.y + 20);
+        ctx.rotate(lean);
+        ctx.scale(n.scale, n.scale);
+        ctx.translate(-n.x, -(n.y + 20));
         ctx.fillStyle = 'rgba(0,0,0,0.18)';
         ctx.beginPath();
         ctx.ellipse(n.x + 4, n.y + 16, 26, 9, 0, 0, Math.PI * 2);
@@ -191,7 +217,12 @@ export class Renderer {
         ctx.closePath();
         ctx.fill();
         if (n.hp < n.maxHp) this.drawHpBar(n.x, n.y - 76, 40, n.hp / n.maxHp);
+        ctx.restore();
       } else if (n.kind === 'rock') {
+        ctx.save();
+        ctx.translate(n.x, n.y + 12);
+        ctx.scale(n.scale, n.scale);
+        ctx.translate(-n.x, -(n.y + 12));
         ctx.fillStyle = 'rgba(0,0,0,0.18)';
         ctx.beginPath();
         ctx.ellipse(n.x + 3, n.y + 12, 28, 9, 0, 0, Math.PI * 2);
@@ -214,7 +245,12 @@ export class Renderer {
         ctx.closePath();
         ctx.fill();
         if (n.hp < n.maxHp) this.drawHpBar(n.x, n.y - 40, 40, n.hp / n.maxHp);
+        ctx.restore();
       } else if (n.kind === 'berry') {
+        ctx.save();
+        ctx.translate(n.x, n.y);
+        ctx.scale(n.scale, n.scale);
+        ctx.translate(-n.x, -n.y);
         ctx.fillStyle = '#3f7a35';
         ctx.beginPath();
         ctx.arc(n.x - 10, n.y, 13, 0, Math.PI * 2);
@@ -229,6 +265,7 @@ export class Renderer {
           ctx.fill();
         }
         if (n.hp < n.maxHp) this.drawHpBar(n.x, n.y - 32, 36, n.hp / n.maxHp);
+        ctx.restore();
       } else if (n.kind === 'grass') {
         ctx.strokeStyle = '#c9b458';
         ctx.lineWidth = 2.5;
@@ -256,6 +293,17 @@ export class Renderer {
         ctx.arc(n.x - 4, n.y - 13, 2, 0, Math.PI * 2);
         ctx.arc(n.x + 4, n.y - 15, 2, 0, Math.PI * 2);
         ctx.fill();
+      }
+      // A landed hit flashes the node white for two frames.
+      if (n.flashT > 0) {
+        ctx.save();
+        ctx.globalAlpha = clamp(n.flashT / 0.07, 0, 1) * 0.8;
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.ellipse(n.x, n.y - 12, 30 * n.scale, 30 * n.scale, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
       }
     }
   }
@@ -336,12 +384,19 @@ export class Renderer {
     const { ctx } = this;
     for (const w of wolves) {
       if (!w.alive) continue;
+      // Swift wolves run leaner and smaller than the common shadewolf.
+      ctx.save();
+      ctx.translate(w.x, w.y);
+      ctx.scale(w.swift ? 0.92 : 1, w.swift ? 0.92 : 1);
+      ctx.translate(-w.x, -w.y);
       const bob = Math.sin(w.walkPhase) * 2;
       ctx.fillStyle = 'rgba(0,0,0,0.25)';
       ctx.beginPath();
       ctx.ellipse(w.x, w.y + 14, 24, 8, 0, 0, Math.PI * 2);
       ctx.fill();
-      const body = w.hurtFlash > 0.4 ? '#c9c2e8' : '#4a4560';
+      const body = w.hurtFlash > 0.85 ? '#ffffff'
+        : w.hurtFlash > 0.4 ? '#c9c2e8'
+          : w.swift ? '#5a4a72' : '#4a4560';
       ctx.fillStyle = body;
       ctx.beginPath();
       ctx.ellipse(w.x, w.y + bob * 0.4, 26, 14, 0, 0, Math.PI * 2);
@@ -363,7 +418,7 @@ export class Renderer {
       ctx.lineTo(hx + 8, w.y + 2);
       ctx.closePath();
       ctx.fill();
-      ctx.fillStyle = '#ff5a4e';
+      ctx.fillStyle = w.swift ? '#c07dff' : '#ff5a4e';
       ctx.beginPath();
       ctx.arc(hx + 6, w.y - 7, 2.4, 0, Math.PI * 2);
       ctx.fill();
@@ -386,6 +441,7 @@ export class Renderer {
         ctx.stroke();
       }
       if (w.hp < w.maxHp) this.drawHpBar(w.x, w.y - 34, 44, w.hp / w.maxHp);
+      ctx.restore();
     }
   }
 
@@ -497,8 +553,8 @@ export class Renderer {
     lctx.fillRect(0, 0, GAME.canvasWidth, GAME.canvasHeight);
     lctx.globalCompositeOperation = 'destination-out';
     const punch = (wx, wy, r) => {
-      const sx = wx - this.camera.x;
-      const sy = wy - this.camera.y;
+      const sx = wx - this.effX;
+      const sy = wy - this.effY;
       const g = lctx.createRadialGradient(sx, sy, r * 0.15, sx, sy, r);
       g.addColorStop(0, 'rgba(0,0,0,1)');
       g.addColorStop(0.7, 'rgba(0,0,0,0.85)');
@@ -513,6 +569,72 @@ export class Renderer {
       if (s.kind === 'campfire') punch(s.x, s.y, GAME.fireLightRadius);
     }
     ctx.drawImage(light, 0, 0);
+    // The campfire is the night's one true light source: lay a warm halo
+    // over the punched light so the fire reads as warmth, not a hole.
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const s of world.structures) {
+      if (s.kind !== 'campfire') continue;
+      const sx = s.x - this.effX;
+      const sy = s.y - this.effY;
+      const r = GAME.fireGlowRadius * (1 + Math.sin(state.time * 9 + s.x) * 0.05);
+      const g = ctx.createRadialGradient(sx, sy, 8, sx, sy, r);
+      g.addColorStop(0, 'rgba(255,150,50,0.34)');
+      g.addColorStop(0.55, 'rgba(255,110,30,0.15)');
+      g.addColorStop(1, 'rgba(255,90,20,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // Drifting leaves: the world breathing. Two or three fresh leaves a
+  // second flutter down across the view, in screen space, day and night.
+  updateLeaves(state) {
+    const dt = Math.min(0.05, Math.max(0, state.time - this.lastTime));
+    this.lastTime = state.time;
+    this.leafAcc += dt * 2.5;
+    while (this.leafAcc >= 1) {
+      this.leafAcc -= 1;
+      if (this.leaves.length < 42) {
+        this.leaves.push({
+          x: Math.random() * GAME.canvasWidth,
+          // The first leaves start mid-air, so the world is already
+          // breathing on the very first frame instead of filling slowly.
+          y: this.leaves.length < 10 ? Math.random() * 380 - 12 : -12,
+          vy: 38 + Math.random() * 26,
+          sway: Math.random() * Math.PI * 2,
+          rot: Math.random() * Math.PI * 2,
+          vr: (Math.random() - 0.5) * 2.4,
+          color: ['#c96f2e', '#d8a03c', '#a34d1d', '#b7a642'][Math.floor(Math.random() * 4)],
+          size: 3 + Math.random() * 3,
+        });
+      }
+    }
+    for (const l of this.leaves) {
+      l.y += l.vy * dt;
+      l.x += Math.sin(state.time * 1.7 + l.sway) * 18 * dt;
+      l.rot += l.vr * dt;
+    }
+    this.leaves = this.leaves.filter((l) => l.y < GAME.canvasHeight + 16);
+  }
+
+  drawLeaves() {
+    const { ctx } = this;
+    for (const l of this.leaves) {
+      ctx.save();
+      ctx.translate(l.x, l.y);
+      ctx.rotate(l.rot);
+      ctx.globalAlpha = 0.75;
+      ctx.fillStyle = l.color;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, l.size, l.size * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.globalAlpha = 1;
   }
 
   drawRain(time) {
@@ -657,6 +779,29 @@ export class Renderer {
     ctx.fill();
     ctx.fillStyle = '#f2e8d5';
     ctx.fillText(state.objective, GAME.canvasWidth / 2, 90);
+
+    // Day-one quest chain: one clear next step at the top-centre, well
+    // clear of the bottom-right controls panel.
+    if (state.quest && !state.quest.done && state.screen === 'playing') {
+      const q = state.quest;
+      const label = q.stage === 0
+        ? `Goal: gather wood  ${Math.min(3, q.wood)}/3`
+        : q.stage === 1
+          ? 'Goal: build a campfire  (select it in Craft, or press 1)'
+          : 'Goal: be beside your campfire when night falls';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      const qw = ctx.measureText(label).width + 30;
+      ctx.fillStyle = 'rgba(46,32,10,0.8)';
+      roundRect(ctx, GAME.canvasWidth / 2 - qw / 2, 106, qw, 26, 8);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,207,77,0.65)';
+      ctx.lineWidth = 1.5;
+      roundRect(ctx, GAME.canvasWidth / 2 - qw / 2, 106, qw, 26, 8);
+      ctx.stroke();
+      ctx.fillStyle = '#ffe9a8';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, GAME.canvasWidth / 2, 124);
+    }
   }
 
   bar(x, y, w, h, frac, lowColor, highColor) {
