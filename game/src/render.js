@@ -3,6 +3,19 @@
 import { GAME, RESOURCE_NAMES, DAY_PHASES } from './config.js';
 import { clamp, lerp } from './random.js';
 
+function hexRgb(hex) {
+  return [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)];
+}
+
+function mixHex(a, b, t) {
+  const ca = hexRgb(a);
+  const cb = hexRgb(b);
+  const r = Math.round(lerp(ca[0], cb[0], t));
+  const g = Math.round(lerp(ca[1], cb[1], t));
+  const bl = Math.round(lerp(ca[2], cb[2], t));
+  return `rgb(${r},${g},${bl})`;
+}
+
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
   ctx.moveTo(x + r, y);
@@ -47,6 +60,13 @@ export class Renderer {
     for (let i = 0; i < 130; i++) {
       this.rainDrops.push({ x: Math.random() * GAME.canvasWidth, y: Math.random() * GAME.canvasHeight, s: 500 + Math.random() * 300 });
     }
+    // The darkness mask is a full-screen offscreen canvas. Build it once
+    // and reuse it every frame — allocating 1280x720 per frame is a
+    // garbage-collector bonfire.
+    this.lightCanvas = document.createElement('canvas');
+    this.lightCanvas.width = GAME.canvasWidth;
+    this.lightCanvas.height = GAME.canvasHeight;
+    this.lightCtx = this.lightCanvas.getContext('2d');
   }
 
   updateCamera(player) {
@@ -85,7 +105,9 @@ export class Renderer {
     this.drawLeaves();
     this.drawLighting(state, tod);
     if (state.raining) this.drawRain(time);
-    this.drawHud(state, tod);
+    // The in-game HUD belongs to the run only — never on the title or
+    // the end screens stacked underneath their own panels.
+    if (state.screen === 'playing' || state.screen === 'paused') this.drawHud(state, tod);
     if (state.screen === 'title') this.drawTitle(state);
     if (state.screen === 'dead' || state.screen === 'won') this.drawEnd(state);
     if (state.flashMessage) this.drawFlashMessage(state);
@@ -93,27 +115,20 @@ export class Renderer {
 
   drawGround(state, tod) {
     const { ctx } = this;
+    // Ground colour follows the darkness curve, so dawn and dusk melt
+    // into day and night instead of snapping between four flat phases.
+    const dark = clamp(tod.darkness / 0.86, 0, 1);
     const g = ctx.createLinearGradient(0, 0, 0, GAME.canvasHeight);
-    if (tod.phase === 3) {
-      g.addColorStop(0, '#131e15');
-      g.addColorStop(1, '#0c140e');
-    } else if (tod.phase === 0) {
-      g.addColorStop(0, '#7fae62');
-      g.addColorStop(1, '#5d8f4a');
-    } else if (tod.phase === 2) {
-      g.addColorStop(0, '#8a7a4e');
-      g.addColorStop(1, '#6b6b40');
-    } else {
-      g.addColorStop(0, '#8fbf6a');
-      g.addColorStop(1, '#6da34e');
-    }
+    g.addColorStop(0, mixHex('#8fbf6a', '#131e15', dark));
+    g.addColorStop(1, mixHex('#6da34e', '#0c140e', dark));
     ctx.fillStyle = g;
     ctx.fillRect(0, 0, GAME.canvasWidth, GAME.canvasHeight);
-    // Subtle ground texture: darker patches in world space.
+    // Subtle ground texture: darker patches in world space, kept faint
+    // so the ground reads as earth, not plastic sheeting.
     const { world } = state;
     ctx.save();
     ctx.translate(-Math.round(this.effX), -Math.round(this.effY));
-    ctx.fillStyle = 'rgba(0,0,0,0.05)';
+    ctx.fillStyle = 'rgba(0,0,0,0.028)';
     for (let i = 0; i < 90; i++) {
       const gx = ((i * 379) % GAME.worldWidth) + 40;
       const gy = ((i * 613) % GAME.worldHeight) + 40;
@@ -385,9 +400,11 @@ export class Renderer {
     for (const w of wolves) {
       if (!w.alive) continue;
       // Swift wolves run leaner and smaller than the common shadewolf.
+      // The whole sprite mirrors on facingX, so a wolf hunting leftward
+      // actually looks leftward.
       ctx.save();
       ctx.translate(w.x, w.y);
-      ctx.scale(w.swift ? 0.92 : 1, w.swift ? 0.92 : 1);
+      ctx.scale((w.swift ? 0.92 : 1) * (w.facingX || 1), w.swift ? 0.92 : 1);
       ctx.translate(-w.x, -w.y);
       const bob = Math.sin(w.walkPhase) * 2;
       ctx.fillStyle = 'rgba(0,0,0,0.25)';
@@ -401,7 +418,7 @@ export class Renderer {
       ctx.beginPath();
       ctx.ellipse(w.x, w.y + bob * 0.4, 26, 14, 0, 0, Math.PI * 2);
       ctx.fill();
-      // Head toward the player: wolves always face their prey.
+      // Head drawn toward +x; the facingX mirror above aims it at prey.
       const hx = w.x + 24;
       ctx.beginPath();
       ctx.arc(hx, w.y - 4 + bob * 0.4, 12, 0, Math.PI * 2);
@@ -440,8 +457,9 @@ export class Renderer {
         ctx.lineTo(lx, w.y + 16 - Math.max(0, lift));
         ctx.stroke();
       }
-      if (w.hp < w.maxHp) this.drawHpBar(w.x, w.y - 34, 44, w.hp / w.maxHp);
       ctx.restore();
+      // Health bar in plain screen space, after the mirror is put away.
+      if (w.hp < w.maxHp) this.drawHpBar(w.x, w.y - 34, 44, w.hp / w.maxHp);
     }
   }
 
@@ -545,10 +563,10 @@ export class Renderer {
     const { ctx } = this;
     if (tod.darkness < 0.06) return;
     const { world, player } = state;
-    const light = document.createElement('canvas');
-    light.width = GAME.canvasWidth;
-    light.height = GAME.canvasHeight;
-    const lctx = light.getContext('2d');
+    const light = this.lightCanvas;
+    const lctx = this.lightCtx;
+    lctx.globalCompositeOperation = 'source-over';
+    lctx.clearRect(0, 0, GAME.canvasWidth, GAME.canvasHeight);
     lctx.fillStyle = `rgba(8,12,30,${tod.darkness})`;
     lctx.fillRect(0, 0, GAME.canvasWidth, GAME.canvasHeight);
     lctx.globalCompositeOperation = 'destination-out';
@@ -564,11 +582,25 @@ export class Renderer {
       lctx.arc(sx, sy, r, 0, Math.PI * 2);
       lctx.fill();
     };
-    punch(player.x, player.y, player.hasTorch ? GAME.playerLightRadius + 60 : GAME.playerLightRadius);
+    punch(player.x, player.y, player.hasTorch ? GAME.torchLightRadius : GAME.playerLightRadius);
     for (const s of world.structures) {
       if (s.kind === 'campfire') punch(s.x, s.y, GAME.fireLightRadius);
     }
     ctx.drawImage(light, 0, 0);
+    // Wolf eyes burn through the dark: drawn over the mask, so a hunting
+    // pack reads as pairs of red (or violet) dots in the black.
+    if (tod.darkness > 0.35) {
+      for (const w of state.wolves) {
+        if (!w.alive) continue;
+        const fx = w.facingX || 1;
+        const ex = w.x + fx * 30 - this.effX;
+        const ey = w.y - 7 - this.effY;
+        ctx.fillStyle = w.swift ? '#c07dff' : '#ff5a4e';
+        ctx.beginPath();
+        ctx.arc(ex, ey, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
     // The campfire is the night's one true light source: lay a warm halo
     // over the punched light so the fire reads as warmth, not a hole.
     ctx.save();
@@ -685,7 +717,7 @@ export class Renderer {
     ctx.fillStyle = '#ffe9a8';
     ctx.font = 'bold 17px system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(`Day ${state.day} of ${GAME.daysToWin} — ${DAY_PHASES[tod.phase].name}`, GAME.canvasWidth / 2, 32);
+    ctx.fillText(`Day ${Math.min(state.day, GAME.daysToWin)} of ${GAME.daysToWin} — ${DAY_PHASES[tod.phase].name}`, GAME.canvasWidth / 2, 32);
     const barX = GAME.canvasWidth / 2 - 110;
     const barW = 220;
     const barY = 44;
@@ -742,12 +774,18 @@ export class Renderer {
     ctx.fillText('Craft  (click or press 1-6)', 26, GAME.canvasHeight - panelH + 8);
     state.craftList.forEach((r, i) => {
       const y = GAME.canvasHeight - panelH + 30 + i * 30;
-      const afford = r.afford && !r.blocked;
+      const afford = r.afford && !r.blocked && !r.owned;
       ctx.fillStyle = afford ? '#8fe388' : 'rgba(255,255,255,0.45)';
       ctx.font = '14px system-ui, sans-serif';
       const cost = Object.entries(r.cost).map(([k, v]) => `${v} ${RESOURCE_NAMES[k]}`).join(' + ');
       ctx.fillText(`[${r.key}] ${r.name} — ${cost}`, 26, y);
-      if (!afford) {
+      if (r.owned) {
+        ctx.fillStyle = '#8fe388';
+        ctx.font = '12px system-ui, sans-serif';
+        ctx.textAlign = 'right';
+        ctx.fillText('owned', 14 + panelW - 12, y);
+        ctx.textAlign = 'left';
+      } else if (!afford) {
         ctx.fillStyle = '#e08a8a';
         ctx.font = '12px system-ui, sans-serif';
         ctx.textAlign = 'right';
@@ -785,7 +823,7 @@ export class Renderer {
     if (state.quest && !state.quest.done && state.screen === 'playing') {
       const q = state.quest;
       const label = q.stage === 0
-        ? `Goal: gather wood  ${Math.min(3, q.wood)}/3`
+        ? `Goal: gather campfire materials — Wood ${Math.min(6, q.wood)}/6 · Stone ${Math.min(4, q.stone || 0)}/4`
         : q.stage === 1
           ? 'Goal: build a campfire  (select it in Craft, or press 1)'
           : 'Goal: be beside your campfire when night falls';
@@ -820,14 +858,16 @@ export class Renderer {
     const { ctx } = this;
     const a = clamp(state.flashMessage.life, 0, 1);
     ctx.globalAlpha = a;
-    ctx.fillStyle = 'rgba(20,24,18,0.8)';
+    // Measure with the font the text will actually be drawn in, and sit
+    // below the quest banner (y=106) instead of on top of it.
+    ctx.font = 'bold 16px system-ui, sans-serif';
     const w = ctx.measureText(state.flashMessage.text).width + 40;
-    roundRect(ctx, GAME.canvasWidth / 2 - w / 2, 100, w, 36, 8);
+    ctx.fillStyle = 'rgba(20,24,18,0.8)';
+    roundRect(ctx, GAME.canvasWidth / 2 - w / 2, 142, w, 36, 8);
     ctx.fill();
     ctx.fillStyle = '#ffe9a8';
-    ctx.font = 'bold 16px system-ui, sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(state.flashMessage.text, GAME.canvasWidth / 2, 124);
+    ctx.fillText(state.flashMessage.text, GAME.canvasWidth / 2, 166);
     ctx.globalAlpha = 1;
   }
 
@@ -847,7 +887,7 @@ export class Renderer {
       'Gather wood, stone, food and fiber by day.',
       'Build a campfire and palisades before dark.',
       'When night falls the shadewolves come hunting.',
-      'Survive until the dawn of day 6.',
+      'Survive all five nights in the hollow.',
     ];
     lines.forEach((l, i) => ctx.fillText(l, GAME.canvasWidth / 2, 310 + i * 30));
     const pulse = 0.6 + 0.4 * Math.sin(state.time * 3);
@@ -874,15 +914,13 @@ export class Renderer {
     ctx.font = '20px system-ui, sans-serif';
     const p = state.player;
     ctx.fillText(
-      `Days survived: ${state.day}   ·   Wolves defeated: ${p.kills}   ·   Resources gathered: ${p.gathered}   ·   Built: ${p.built}`,
+      `Days survived: ${Math.min(state.day, GAME.daysToWin)}   ·   Wolves defeated: ${p.kills}   ·   Resources gathered: ${p.gathered}   ·   Built: ${p.built}`,
       GAME.canvasWidth / 2,
       310,
     );
-    ctx.fillText(won ? 'Dawn breaks on day 6. The ember still burns.' : 'Press R to try again.', GAME.canvasWidth / 2, 350);
-    if (!won) {
-      ctx.fillStyle = '#ffe9a8';
-      ctx.font = 'bold 22px system-ui, sans-serif';
-      ctx.fillText('▶  Press R to try again', GAME.canvasWidth / 2, 420);
-    }
+    ctx.fillText(won ? 'You outlasted all five nights. The ember still burns.' : 'The hollow is patient — it will be here when you return.', GAME.canvasWidth / 2, 350);
+    ctx.fillStyle = '#ffe9a8';
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillText('▶  Press R to play again', GAME.canvasWidth / 2, 420);
   }
 }

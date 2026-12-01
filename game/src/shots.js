@@ -46,7 +46,7 @@ export function applyShot(state, shot, seed) {
     // Mid-day: a campfire and a palisade built, resources in the pack,
     // the player mid-swing at a pine.
     state.screen = 'playing';
-    state.quest = { stage: 3, wood: 3, done: true };
+    state.quest = { stage: 3, wood: 6, stone: 4, done: true };
     state.day = 2;
     state.timeInDay = GAME.dayLengthSec * 0.45;
     player.inv = { wood: 14, stone: 9, food: 7, fiber: 5 };
@@ -70,7 +70,7 @@ export function applyShot(state, shot, seed) {
   if (shot === 'night') {
     // Night: wolves closing in on a lit camp, torch in hand.
     state.screen = 'playing';
-    state.quest = { stage: 3, wood: 3, done: true };
+    state.quest = { stage: 3, wood: 6, stone: 4, done: true };
     state.day = 3;
     state.timeInDay = GAME.dayLengthSec + GAME.nightLengthSec * 0.45;
     player.inv = { wood: 8, stone: 5, food: 4, fiber: 3 };
@@ -89,14 +89,14 @@ export function applyShot(state, shot, seed) {
     state.wolves = [w1, w2, w3];
     player.swing = 0.5;
     player.facing = Math.atan2(-60, 330);
-    fx.floatText(cx + 260, cy + 140, '-34', '#ff7a6b');
+    fx.floatText(cx + 260, cy + 140, '-44', '#ff7a6b');
     return;
   }
 
   if (shot === 'end') {
     // Dawn of day 6: the win screen over a built camp.
     state.screen = 'won';
-    state.quest = { stage: 3, wood: 3, done: true };
+    state.quest = { stage: 3, wood: 6, stone: 4, done: true };
     state.day = 6;
     state.timeInDay = 6; // a few seconds into dawn, so the light has broken
     player.inv = { wood: 21, stone: 12, food: 9, fiber: 8 };

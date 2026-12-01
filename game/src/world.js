@@ -22,6 +22,17 @@ export class World {
     this.generate();
   }
 
+  // Ellipse-normalised distance to a pond: < 1 means inside the water.
+  pondDepth(x, y, pad = 0) {
+    let best = Infinity;
+    for (const p of this.ponds || []) {
+      const dx = (x - p.x) / (p.r + pad);
+      const dy = (y - p.y) / (p.r * 0.7 + pad);
+      best = Math.min(best, Math.hypot(dx, dy));
+    }
+    return best;
+  }
+
   generate() {
     const rng = this.rng;
     const W = GAME.worldWidth;
@@ -29,35 +40,8 @@ export class World {
     // A clearing around the spawn so the first campfire has room.
     const cx = W / 2;
     const cy = H / 2;
-    const counts = { tree: 150, rock: 70, berry: 55, grass: 90, mushroom: 30 };
-    for (const [kind, n] of Object.entries(counts)) {
-      for (let i = 0; i < n; i++) {
-        let x;
-        let y;
-        let tries = 0;
-        do {
-          x = range(rng, 80, W - 80);
-          y = range(rng, 80, H - 80);
-          tries++;
-        } while (dist(x, y, cx, cy) < 220 && tries < 12);
-        const def = NODE_KINDS[kind];
-        this.nodes.push({
-          id: this.nodes.length,
-          kind,
-          x,
-          y,
-          hp: def.hp,
-          maxHp: def.hp,
-          radius: kind === 'tree' ? 26 : kind === 'rock' ? 30 : 20,
-          sway: rng() * Math.PI * 2,
-          variant: intRange(rng, 0, 2),
-          scale: range(rng, 0.82, 1.22),
-          flashT: 0,
-        });
-      }
-    }
-    // Ponds: flat water the player cannot gather from, just scenery.
-    // Keep them clear of the spawn clearing so the camp starts on dry land.
+    // Ponds first: nodes must know where the water is so nothing grows in it.
+    // Keep ponds clear of the spawn clearing so the camp starts on dry land.
     this.ponds = [];
     for (let i = 0; i < 5; i++) {
       let px;
@@ -73,6 +57,39 @@ export class World {
         y: py,
         r: range(rng, 90, 170),
       });
+    }
+    const counts = { tree: 150, rock: 70, berry: 55, grass: 90, mushroom: 30 };
+    for (const [kind, n] of Object.entries(counts)) {
+      for (let i = 0; i < n; i++) {
+        const radius = kind === 'tree' ? 26 : kind === 'rock' ? 30 : 20;
+        let x;
+        let y;
+        let tries = 0;
+        let ok = false;
+        while (!ok && tries < 16) {
+          x = range(rng, 80, W - 80);
+          y = range(rng, 80, H - 80);
+          tries++;
+          if (dist(x, y, cx, cy) < 220) continue; // keep the spawn clearing open
+          if (this.pondDepth(x, y, radius * 0.5) < 1) continue; // never in the water
+          // Minimum spacing: nodes may cluster loosely, never stack.
+          ok = this.nodes.every((m) => dist(x, y, m.x, m.y) >= (radius + m.radius) * 0.8);
+        }
+        const def = NODE_KINDS[kind];
+        this.nodes.push({
+          id: this.nodes.length,
+          kind,
+          x,
+          y,
+          hp: def.hp,
+          maxHp: def.hp,
+          radius,
+          sway: rng() * Math.PI * 2,
+          variant: intRange(rng, 0, 2),
+          scale: range(rng, 0.82, 1.22),
+          flashT: 0,
+        });
+      }
     }
     // Decorative flowers and pebbles, no gameplay.
     for (let i = 0; i < 260; i++) {
@@ -143,8 +160,23 @@ export class World {
     return best;
   }
 
-  // Keep the player inside the world and out of solid things.
-  collide(px, py, radius) {
+  // Can a structure stand here? Not in a pond, not on a resource node,
+  // not on top of another building.
+  canPlaceStructure(x, y) {
+    if (this.pondDepth(x, y, 24) < 1) return false;
+    for (const n of this.nodes) {
+      if (n.hp <= 0) continue;
+      if (dist(x, y, n.x, n.y) < n.radius + 24) return false;
+    }
+    for (const s of this.structures) {
+      if (dist(x, y, s.x, s.y) < 48) return false;
+    }
+    return true;
+  }
+
+  // Keep things inside the world and out of solid things: trees, rocks,
+  // walls (unless skipped) and pond water.
+  collide(px, py, radius, skipWalls = false) {
     let x = clamp(px, 30, GAME.worldWidth - 30);
     let y = clamp(py, 30, GAME.worldHeight - 30);
     for (const n of this.nodes) {
@@ -158,14 +190,30 @@ export class World {
         y += (y - n.y) * push;
       }
     }
-    for (const s of this.structures) {
-      if (s.kind !== 'wall') continue;
-      const d = dist(x, y, s.x, s.y);
-      const min = 30 + radius;
-      if (d < min && d > 0.01) {
-        const push = (min - d) / d;
-        x += (x - s.x) * push;
-        y += (y - s.y) * push;
+    if (!skipWalls) {
+      for (const s of this.structures) {
+        if (s.kind !== 'wall') continue;
+        const d = dist(x, y, s.x, s.y);
+        const min = 30 + radius;
+        if (d < min && d > 0.01) {
+          const push = (min - d) / d;
+          x += (x - s.x) * push;
+          y += (y - s.y) * push;
+        }
+      }
+    }
+    // Water is not walkable: push back out to the pond's edge.
+    for (const p of this.ponds || []) {
+      const rx = p.r + radius;
+      const ry = p.r * 0.7 + radius;
+      const dx = (x - p.x) / rx;
+      const dy = (y - p.y) / ry;
+      const e = Math.hypot(dx, dy);
+      if (e < 1 && e > 0.001) {
+        x = p.x + (dx / e) * rx;
+        y = p.y + (dy / e) * ry;
+      } else if (e <= 0.001) {
+        x = p.x + rx;
       }
     }
     return { x, y };

@@ -21,6 +21,7 @@ export class Player {
     this.rollDx = 0;
     this.rollDy = 0;
     this.swing = 0; // axe swing animation 0..1
+    this.attackCooldown = 0; // seconds until the next landed swing is allowed
     this.hurtFlash = 0;
     this.walkPhase = 0;
     this.moving = false;
@@ -41,6 +42,7 @@ export class Player {
     this.hurtFlash = Math.max(0, this.hurtFlash - dt * 3);
     this.swing = Math.max(0, this.swing - dt * 4);
     this.rollCooldown = Math.max(0, this.rollCooldown - dt);
+    this.attackCooldown = Math.max(0, this.attackCooldown - dt);
 
     // Hunger always ticks; starving drains health.
     this.hunger = clamp(this.hunger - GAME.hungerDrainPerSec * dt, 0, this.maxHunger);
@@ -89,6 +91,11 @@ export class Player {
   }
 
   hurt(amount, fx) {
+    // A dodge roll is true invincibility: teeth close on empty air.
+    if (this.rollTime > 0) {
+      fx.floatText(this.x, this.y - 34, 'DODGE!', '#ffe9a8');
+      return false;
+    }
     this.health = clamp(this.health - amount, 0, this.maxHealth);
     this.hurtFlash = 1;
     fx.burst(this.x, this.y, 10, '#e04848');
@@ -103,9 +110,10 @@ export class Player {
   eat(fx) {
     if (this.inv.food <= 0) return false;
     this.inv.food -= 1;
-    this.hunger = clamp(this.hunger + 26, 0, this.maxHunger);
+    // Raw food is a snack, not a meal: a little hunger, a little health.
+    this.hunger = clamp(this.hunger + GAME.berryHunger, 0, this.maxHunger);
     this.heal(GAME.berryHeal);
-    fx.floatText(this.x, this.y - 30, '+26 food  +12 hp', '#8fe388');
+    fx.floatText(this.x, this.y - 30, `+${GAME.berryHunger} food  +${GAME.berryHeal} hp`, '#8fe388');
     return true;
   }
 }
@@ -125,20 +133,28 @@ export class Wolf {
     this.hurtFlash = 0;
     this.walkPhase = Math.random() * 6;
     this.state = 'hunt';
-    this.biteWindup = 0;
+    this.facingX = 1; // sprite mirror: 1 faces right, -1 faces left
+    this.kbx = 0; // knockback velocity, px/s, decays in update
+    this.kby = 0;
     this.alive = true;
   }
 
-  update(dt, player, world, fx) {
+  update(dt, player, world, fx, pack = null) {
     this.attackCooldown = Math.max(0, this.attackCooldown - dt);
     this.hurtFlash = Math.max(0, this.hurtFlash - dt * 3);
     const d = dist(this.x, this.y, player.x, player.y);
     const target = this.pickTarget(player, world);
     const a = angleTo(this.x, this.y, target.x, target.y);
+    if (Math.cos(a) > 0.15) this.facingX = 1;
+    else if (Math.cos(a) < -0.15) this.facingX = -1;
     this.walkPhase += dt * 9;
     const step = this.speed * dt;
-    const nx = this.x + Math.cos(a) * step;
-    const ny = this.y + Math.sin(a) * step;
+    // Knockback shoves the wolf on top of its own movement, then bleeds off.
+    const nx = this.x + Math.cos(a) * step + this.kbx * dt;
+    const ny = this.y + Math.sin(a) * step + this.kby * dt;
+    const kbDecay = Math.max(0, 1 - dt * 7);
+    this.kbx *= kbDecay;
+    this.kby *= kbDecay;
     // Wolves path around trees but chew through walls they touch.
     const wall = world.nearestStructure(this.x, this.y, 34, 'wall');
     if (wall && dist(nx, ny, wall.x, wall.y) < 34) {
@@ -150,11 +166,28 @@ export class Wolf {
       }
       return;
     }
-    this.x = clamp(nx, 30, GAME.worldWidth - 30);
-    this.y = clamp(ny, 30, GAME.worldHeight - 30);
+    // Solid world: trees, rocks and pond water all push back. Walls are
+    // skipped here — the chew check above owns wall contact.
+    const p = world.collide(nx, ny, this.radius, true);
+    this.x = p.x;
+    this.y = p.y;
+    // Pack spacing: packmates shove each other softly instead of stacking.
+    if (pack) {
+      for (const other of pack) {
+        if (other === this || !other.alive) continue;
+        const od = dist(this.x, this.y, other.x, other.y);
+        if (od > 0.01 && od < 34) {
+          const push = ((34 - od) / 2 / od);
+          this.x += (this.x - other.x) * push;
+          this.y += (this.y - other.y) * push;
+        }
+      }
+      this.x = clamp(this.x, 30, GAME.worldWidth - 30);
+      this.y = clamp(this.y, 30, GAME.worldHeight - 30);
+    }
     if (d < player.radius + this.radius + 6 && this.attackCooldown <= 0) {
-      this.attackCooldown = 1.1;
-      this.biteWindup = 0.18;
+      // The bite cooldown alone paces attacks — no separate windup state.
+      this.attackCooldown = GAME.wolfBiteCooldownSec;
       if (player.hurt(GAME.wolfDamage, fx)) {
         // player death is handled by main.js
       }
@@ -172,10 +205,16 @@ export class Wolf {
     return player;
   }
 
-  hurt(amount, fx) {
+  hurt(amount, fx, fromX, fromY) {
     this.hp -= amount;
     this.hurtFlash = 1;
     fx.burst(this.x, this.y, 7, '#ff7a6b');
+    // A landed blow knocks the wolf back, away from whoever swung.
+    if (fromX !== undefined && fromY !== undefined) {
+      const a = angleTo(fromX, fromY, this.x, this.y);
+      this.kbx += Math.cos(a) * GAME.wolfKnockback;
+      this.kby += Math.sin(a) * GAME.wolfKnockback;
+    }
     if (this.hp <= 0) {
       this.alive = false;
       fx.burst(this.x, this.y, 22, '#8a7fd6');

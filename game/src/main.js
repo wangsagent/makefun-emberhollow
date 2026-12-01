@@ -35,7 +35,7 @@ const state = {
   spawnTimer: 0,
   time: 0,
   paused: false,
-  quest: { stage: 0, wood: 0, done: false },
+  quest: { stage: 0, wood: 0, stone: 0, done: false },
   freeze: 0,
   siegeTimer: 0,
   nightSpawned: 0,
@@ -49,15 +49,16 @@ function refreshCraft() {
   state.craftList = craftableList(state.player, state.world);
 }
 
-// The day-one quest chain: gather wood, raise a campfire, be beside it at
-// nightfall. Each finished step rings the little ding and moves on.
+// The day-one quest chain: gather a campfire's worth of wood and stone,
+// raise the campfire, be beside it at nightfall. Each finished step rings
+// the little ding and moves on.
 function updateQuest() {
   const q = state.quest;
   if (!q || q.done) return;
-  if (q.stage === 0 && q.wood >= 3) {
+  if (q.stage === 0 && q.wood >= 6 && q.stone >= 4) {
     q.stage = 1;
     sfx.ding();
-    setFlash('Wood gathered! Now build a campfire.');
+    setFlash('Materials ready! Now build a campfire.');
   } else if (q.stage === 1 && state.world.structures.some((s) => s.kind === 'campfire')) {
     q.stage = 2;
     sfx.ding();
@@ -86,11 +87,19 @@ function tryGatherAt(wx, wy) {
     }
   }
   if (wolf) {
+    // The click picked a wolf, but the swing still has to reach it: no
+    // cross-screen kills, and swings land at most once per cooldown.
+    if (dist(player.x, player.y, wolf.x, wolf.y) > GAME.attackRange + wolf.radius) {
+      setFlash('Too far away — get closer to strike.');
+      return;
+    }
+    if (player.attackCooldown > 0) return;
+    player.attackCooldown = GAME.attackCooldownSec;
     player.facing = angleTo(player.x, player.y, wolf.x, wolf.y);
     player.swing = 1;
     sfx.hit();
     state.freeze = 0.05; // hit-stop: the blow lands with weight
-    const died = wolf.hurt(player.damage, fx);
+    const died = wolf.hurt(player.damage, fx, player.x, player.y);
     fx.floatText(wolf.x, wolf.y - 30, `-${player.damage}`, '#ff9d8a');
     if (died) {
       player.kills += 1;
@@ -122,6 +131,7 @@ function tryGatherAt(wx, wy) {
       player.inv[k] = (player.inv[k] || 0) + v;
       player.gathered += v;
       if (k === 'wood') state.quest.wood += v;
+      if (k === 'stone') state.quest.stone += v;
       const label = { wood: 'Wood', stone: 'Stone', food: 'Food', fiber: 'Fiber' }[k];
       fx.floatText(node.x, node.y - 34, `+${v} ${label}`, '#ffe9a8');
     }
@@ -217,8 +227,20 @@ function updatePlaying(dt) {
     player.facing = angleTo(player.x, player.y, wx, wy);
   }
 
+  // Clicks are claimed by the craft panel first: a click on a panel row
+  // crafts (or does nothing) and never falls through to the world.
+  let panelClick = false;
+  if (input.clicked) {
+    const panelH = 34 + state.craftList.length * 30;
+    const top = GAME.canvasHeight - panelH - 14;
+    if (input.clickX >= 14 && input.clickX <= 394 && input.clickY >= top && input.clickY <= top + panelH) {
+      panelClick = true;
+      const idx = Math.floor((input.clickY - (top + 22)) / 30);
+      if (idx >= 0 && idx < state.craftList.length) tryCraft(state.craftList[idx].id);
+    }
+  }
   // Click: chop / mine / attack. E: gather the nearest node.
-  if (input.clicked) tryGatherAt(input.clickX + renderer.camera.x, input.clickY + renderer.camera.y);
+  if (input.clicked && !panelClick) tryGatherAt(input.clickX + renderer.camera.x, input.clickY + renderer.camera.y);
   if (input.wasPressed('KeyE')) {
     const node = world.nearestNode(player.x, player.y, GAME.gatherRange + 50);
     if (node) tryGatherAt(node.x, node.y);
@@ -244,19 +266,9 @@ function updatePlaying(dt) {
       if (recipe) tryCraft(recipe.id);
     }
   }
-  // Clicking a craft row in the panel.
-  if (input.clicked) {
-    const panelH = 34 + state.craftList.length * 30;
-    const top = GAME.canvasHeight - panelH - 14;
-    if (input.clickX >= 14 && input.clickX <= 394 && input.clickY >= top && input.clickY <= top + panelH) {
-      const idx = Math.floor((input.clickY - (top + 22)) / 30);
-      if (idx >= 0 && idx < state.craftList.length) tryCraft(state.craftList[idx].id);
-    }
-  }
-
   // Wolves hunt.
   for (const w of state.wolves) {
-    if (w.alive) w.update(dt, player, world, fx);
+    if (w.alive) w.update(dt, player, world, fx, state.wolves);
   }
   state.wolves = state.wolves.filter((w) => w.alive);
 
@@ -309,7 +321,7 @@ function resetGame() {
   state.objective = 'Gather wood and stone — build a campfire before nightfall.';
   state.flashMessage = null;
   state.raining = false;
-  state.quest = { stage: 0, wood: 0, done: false };
+  state.quest = { stage: 0, wood: 0, stone: 0, done: false };
   state.freeze = 0;
   state.siegeTimer = 0;
   state.nightSpawned = 0;
@@ -322,6 +334,7 @@ function frame(now) {
   const dt = clamp((now - last) / 1000, 0, 0.05);
   last = now;
   state.time += dt;
+  let consumeInput = true;
 
   if (state.screen === 'title') {
     if (input.clicked || input.wasPressed('Enter') || input.wasPressed('Space')) {
@@ -333,8 +346,12 @@ function frame(now) {
   } else if (state.screen === 'playing') {
     if (state.freeze > 0) {
       // Hit-stop: a landed blow freezes the world's logic for a beat
-      // while the renderer keeps drawing the frame.
+      // while the renderer keeps drawing the frame. Particles and float
+      // texts keep living, and input is buffered — not swallowed — so a
+      // click or key pressed during the freeze fires on the next frame.
       state.freeze -= dt;
+      state.fx.update(dt);
+      consumeInput = false;
     } else {
       updatePlaying(dt);
     }
@@ -348,7 +365,7 @@ function frame(now) {
 
   renderer.updateCamera(state.player);
   renderer.render(state);
-  input.endFrame();
+  if (consumeInput) input.endFrame();
   requestAnimationFrame(frame);
 }
 
